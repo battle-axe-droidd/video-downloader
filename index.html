@@ -96,10 +96,17 @@
   </footer>
 
 <script>
-  // Apna backend (Vercel) — frontend GitHub Pages par hai, processing yahan hoti hai.
-  const API = location.hostname.endsWith('.vercel.app')
+  // Apna backend (Cloudflare Pages) — frontend GitHub Pages par hai, processing yahan hoti hai.
+  // Agar site khud backend wali deployment (pages.dev / vercel.app / localhost) se khuli ho
+  // to API same-origin hai. Project ka naam badle to neeche wala domain bhi badalna hoga.
+  const API = (location.hostname.endsWith('.pages.dev') ||
+               location.hostname.endsWith('.workers.dev') ||
+               location.hostname.endsWith('.vercel.app') ||
+               location.hostname.endsWith('.onrender.com') ||
+               location.hostname.endsWith('.hf.space') ||
+               location.hostname === 'localhost')
     ? '' // backend isi deployment mein hai
-    : 'https://video-downloader-api-abdulrahman-dogar-web.vercel.app';
+    : 'https://video-downloader-pk.pages.dev';
   const linkEl = document.getElementById('link');
   const statusEl = document.getElementById('status');
   const goBtn = document.getElementById('goBtn');
@@ -129,6 +136,471 @@
     return ' • ' + m + ':' + String(sec).padStart(2, '0');
   }
 
+
+  // ---- YouTube MP4 merge (video-only + audio-only -> ek MP4, browser mein) ----
+function u32(buf, off) { return buf[off] * 16777216 + (buf[off + 1] << 16) + (buf[off + 2] << 8) + buf[off + 3]; }
+function i32(buf, off) { const v = u32(buf, off); return v > 2147483647 ? v - 4294967296 : v; }
+function u16(buf, off) { return (buf[off] << 8) + buf[off + 1]; }
+function typeAt(buf, off) { return String.fromCharCode(buf[off], buf[off + 1], buf[off + 2], buf[off + 3]); }
+
+// Ek box ke andar child boxes ki list [{type,start,size,header}]
+function childBoxes(buf, start, end) {
+  const out = [];
+  let i = start;
+  while (i + 8 <= end) {
+    let size = u32(buf, i);
+    const type = typeAt(buf, i + 4);
+    let header = 8;
+    if (size === 1) { size = u32(buf, i + 8) * 4294967296 + u32(buf, i + 12); header = 16; }
+    else if (size === 0) size = end - i;
+    if (size < header || i + size > end + 8) break;
+    out.push({ type, start: i, size: Math.min(size, end - i), header });
+    i += size;
+  }
+  return out;
+}
+function findBox(buf, start, end, path) {
+  let boxes = childBoxes(buf, start, end);
+  for (const name of path) {
+    const b = boxes.find((x) => x.type === name);
+    if (!b) return null;
+    if (name === path[path.length - 1]) return b;
+    boxes = childBoxes(buf, b.start + b.header, b.start + b.size);
+  }
+  return null;
+}
+
+// Init segment (ftyp+moov) parse: codec config, timescale, trex defaults.
+function parseInit(buf) {
+  const moov = findBox(buf, 0, buf.length, ['moov']);
+  if (!moov) throw new Error('moov nahi mila');
+  const mvhd = findBox(buf, moov.start + moov.header, moov.start + moov.size, ['mvhd']);
+  const trak = findBox(buf, moov.start + moov.header, moov.start + moov.size, ['trak']);
+  if (!trak) throw new Error('trak nahi mila');
+  const tkhd = findBox(buf, trak.start + trak.header, trak.start + trak.size, ['tkhd']);
+  const mdia = findBox(buf, trak.start + trak.header, trak.start + trak.size, ['mdia']);
+  const mdhd = findBox(buf, mdia.start + mdia.header, mdia.start + mdia.size, ['mdhd']);
+  const hdlr = findBox(buf, mdia.start + mdia.header, mdia.start + mdia.size, ['hdlr']);
+  const stsd = findBox(buf, mdia.start + mdia.header, mdia.start + mdia.size, ['minf', 'stbl', 'stsd']);
+  if (!mdhd || !stsd) throw new Error('mdhd/stsd nahi mila');
+  const mdVer = buf[mdhd.start + mdhd.header];
+  const timescale = mdVer === 1 ? u32(buf, mdhd.start + mdhd.header + 20) : u32(buf, mdhd.start + mdhd.header + 12);
+  const handler = typeAt(buf, hdlr.start + hdlr.header + 8);
+  // stsd: version/flags(4) + entry_count(4) + pehla entry (poora copy hoga)
+  const entryStart = stsd.start + stsd.header + 8;
+  const entrySize = u32(buf, entryStart);
+  const entry = buf.slice(entryStart, entryStart + entrySize);
+  const codec = typeAt(buf, entryStart + 4);
+  let width = 0, height = 0;
+  if (tkhd) {
+    width = u32(buf, tkhd.start + tkhd.size - 8) / 65536;
+    height = u32(buf, tkhd.start + tkhd.size - 4) / 65536;
+  }
+  // trex defaults (mvex)
+  let trex = { duration: 0, size: 0, flags: 0 };
+  const trexBox = findBox(buf, moov.start + moov.header, moov.start + moov.size, ['mvex', 'trex']);
+  if (trexBox) {
+    const o = trexBox.start + trexBox.header + 4;
+    trex = { duration: u32(buf, o + 8), size: u32(buf, o + 12), flags: u32(buf, o + 16) };
+  }
+  const movieTimescale = mvhd ? (buf[mvhd.start + mvhd.header] === 1 ? u32(buf, mvhd.start + mvhd.header + 20) : u32(buf, mvhd.start + mvhd.header + 12)) : 1000;
+  return { timescale, handler, entry, codec, width, height, trex, movieTimescale };
+}
+
+// moof parse: samples ki metadata (size/duration/cts/flags) + decode time.
+function parseMoof(buf, moof, trex) {
+  const traf = findBox(buf, moof.start + moof.header, moof.start + moof.size, ['traf']);
+  if (!traf) throw new Error('traf nahi mila');
+  const tfhd = findBox(buf, traf.start + traf.header, traf.start + traf.size, ['tfhd']);
+  const tfdt = findBox(buf, traf.start + traf.header, traf.start + traf.size, ['tfdt']);
+  const truns = childBoxes(buf, traf.start + traf.header, traf.start + traf.size).filter((b) => b.type === 'trun');
+  if (!tfhd || !truns.length) throw new Error('tfhd/trun nahi mila');
+  let o = tfhd.start + tfhd.header;
+  const tfFlags = (buf[o + 1] << 16) | (buf[o + 2] << 8) | buf[o + 3];
+  o += 4 + 4; // version/flags + track id
+  if (tfFlags & 0x000001) o += 8; // base-data-offset
+  if (tfFlags & 0x000002) o += 4; // sample-description-index
+  let defDuration = trex.duration, defSize = trex.size, defFlags = trex.flags;
+  if (tfFlags & 0x000008) { defDuration = u32(buf, o); o += 4; }
+  if (tfFlags & 0x000010) { defSize = u32(buf, o); o += 4; }
+  if (tfFlags & 0x000020) { defFlags = u32(buf, o); o += 4; }
+  let decodeTime = 0;
+  if (tfdt) {
+    const ver = buf[tfdt.start + tfdt.header];
+    decodeTime = ver === 1
+      ? u32(buf, tfdt.start + tfdt.header + 4) * 4294967296 + u32(buf, tfdt.start + tfdt.header + 8)
+      : u32(buf, tfdt.start + tfdt.header + 4);
+  }
+  const samples = [];
+  for (const trun of truns) {
+    let p = trun.start + trun.header;
+    const ver = buf[p];
+    const flags = (buf[p + 1] << 16) | (buf[p + 2] << 8) | buf[p + 3];
+    p += 4;
+    const count = u32(buf, p); p += 4;
+    if (flags & 0x000001) p += 4; // data-offset
+    let firstFlags = null;
+    if (flags & 0x000004) { firstFlags = u32(buf, p); p += 4; }
+    for (let i = 0; i < count; i++) {
+      let duration = defDuration, size = defSize, sflags = (i === 0 && firstFlags !== null) ? firstFlags : defFlags, cts = 0;
+      if (flags & 0x000100) { duration = u32(buf, p); p += 4; }
+      if (flags & 0x000200) { size = u32(buf, p); p += 4; }
+      if (flags & 0x000400) { sflags = u32(buf, p); p += 4; }
+      if (flags & 0x000800) { cts = ver === 1 ? i32(buf, p) : u32(buf, p); p += 4; }
+      samples.push({ size, duration, cts, flags: sflags });
+    }
+  }
+  return { decodeTime, samples };
+}
+
+// Stream ko boxes mein parho: init pehle, phir har moof+mdat fragment.
+class FragmentStream {
+  constructor(reader) { // reader: {read(): Promise<{done, value:Uint8Array}>}
+    this.reader = reader;
+    this.buf = new Uint8Array(0);
+    this.eof = false;
+    this.init = null;
+    this.bytesRead = 0;
+  }
+  async fill(min) {
+    while (this.buf.length < min && !this.eof) {
+      const { done, value } = await this.reader.read();
+      if (done) { this.eof = true; break; }
+      this.bytesRead += value.length;
+      const next = new Uint8Array(this.buf.length + value.length);
+      next.set(this.buf); next.set(value, this.buf.length);
+      this.buf = next;
+    }
+  }
+  async nextBox() {
+    await this.fill(8);
+    if (this.buf.length < 8) return null;
+    let size = u32(this.buf, 0);
+    const type = typeAt(this.buf, 4);
+    let header = 8;
+    if (size === 1) { await this.fill(16); size = u32(this.buf, 8) * 4294967296 + u32(this.buf, 12); header = 16; }
+    else if (size === 0) throw new Error('size-0 box support nahi');
+    await this.fill(size);
+    if (this.buf.length < size) throw new Error('Stream adhoora khatam ho gaya (' + type + ')');
+    const box = { type, start: 0, size, header, data: this.buf.slice(0, size) };
+    this.buf = this.buf.slice(size);
+    return box;
+  }
+  async readInit() {
+    const parts = [];
+    let total = 0;
+    for (;;) {
+      const box = await this.nextBox();
+      if (!box) throw new Error('Init segment nahi mila');
+      if (box.type === 'moof') { this.pendingMoof = box; break; }
+      if (box.type === 'ftyp' || box.type === 'moov') { parts.push(box.data); total += box.data.length; }
+      if (box.type === 'moov') {
+        const all = new Uint8Array(total);
+        let off = 0;
+        for (const part of parts) { all.set(part, off); off += part.length; }
+        this.init = parseInit(all);
+        return this.init;
+      }
+    }
+    throw new Error('moov nahi mila');
+  }
+  async nextFragment() {
+    let moof = this.pendingMoof || null;
+    this.pendingMoof = null;
+    while (!moof) {
+      const box = await this.nextBox();
+      if (!box) return null;
+      if (box.type === 'moof') moof = box;
+      // sidx / free / styp waghera skip
+    }
+    const meta = parseMoof(moof.data, { start: 0, size: moof.size, header: moof.header }, this.init.trex);
+    const mdat = await this.nextBox();
+    if (!mdat || mdat.type !== 'mdat') throw new Error('moof ke baad mdat nahi aaya');
+    const data = mdat.data.subarray(mdat.header);
+    const expect = meta.samples.reduce((a, s) => a + s.size, 0);
+    if (expect !== data.length) throw new Error(`Fragment size mismatch: samples ${expect} vs mdat ${data.length}`);
+    return { decodeTime: meta.decodeTime, samples: meta.samples, data };
+  }
+}
+
+// ---------- MP4 box writing ----------
+function box(type, ...payloads) {
+  let len = 8;
+  for (const p of payloads) len += p.length;
+  const out = new Uint8Array(len);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, len);
+  for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i);
+  let off = 8;
+  for (const p of payloads) { out.set(p, off); off += p.length; }
+  return out;
+}
+function fullBox(type, version, flags, ...payloads) {
+  const head = new Uint8Array(4);
+  head[0] = version; head[1] = (flags >> 16) & 255; head[2] = (flags >> 8) & 255; head[3] = flags & 255;
+  return box(type, head, ...payloads);
+}
+function u32s(...vals) {
+  const out = new Uint8Array(vals.length * 4);
+  const dv = new DataView(out.buffer);
+  vals.forEach((v, i) => dv.setUint32(i * 4, v >>> 0));
+  return out;
+}
+function u16s(...vals) {
+  const out = new Uint8Array(vals.length * 2);
+  const dv = new DataView(out.buffer);
+  vals.forEach((v, i) => dv.setUint16(i * 2, v & 65535));
+  return out;
+}
+function rle(values) {
+  const out = [];
+  for (const v of values) {
+    if (out.length && out[out.length - 1][1] === v) out[out.length - 1][0]++;
+    else out.push([1, v]);
+  }
+  return out;
+}
+
+function buildTrack(track, trackId, movieTimescale) {
+  const { init, sizes, durations, ctsList, syncList, chunkOffsets, chunkCounts } = track;
+  const totalDuration = durations.reduce((a, b) => a + b, 0);
+  const movieDuration = Math.round(totalDuration * movieTimescale / init.timescale);
+  const isVideo = init.handler === 'vide';
+  const now = Math.floor(Date.now() / 1000) + 2082844800; // Mac epoch
+
+  const tkhd = fullBox('tkhd', 0, 7,
+    u32s(now, now, trackId, 0, movieDuration),
+    u32s(0, 0), u16s(0, 0, isVideo ? 0 : 0x0100, 0),
+    u32s(0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000),
+    u32s(Math.round((init.width || 0) * 65536), Math.round((init.height || 0) * 65536)));
+
+  let edts = new Uint8Array(0);
+  const firstCts = ctsList.length ? ctsList[0] : 0;
+  if (firstCts > 0) {
+    edts = box('edts', fullBox('elst', 0, 0, u32s(1, movieDuration, firstCts), u16s(1, 0)));
+  }
+
+  const mdhd = fullBox('mdhd', 0, 0, u32s(now, now, init.timescale, totalDuration), u16s(0x55c4, 0));
+  const hdlrName = new TextEncoder().encode((isVideo ? 'VideoHandler' : 'SoundHandler') + '\0');
+  const hdlr = fullBox('hdlr', 0, 0, u32s(0), new TextEncoder().encode(init.handler), u32s(0, 0, 0), hdlrName);
+  const mediaHeader = isVideo
+    ? fullBox('vmhd', 0, 1, u16s(0, 0, 0, 0))
+    : fullBox('smhd', 0, 0, u16s(0, 0));
+  const dinf = box('dinf', fullBox('dref', 0, 0, u32s(1), fullBox('url ', 0, 1)));
+
+  const stsd = fullBox('stsd', 0, 0, u32s(1), init.entry);
+  const sttsEntries = rle(durations);
+  const stts = fullBox('stts', 0, 0, u32s(sttsEntries.length), u32s(...sttsEntries.flat()));
+  let ctts = new Uint8Array(0);
+  if (ctsList.some((c) => c !== 0)) {
+    const ver = ctsList.some((c) => c < 0) ? 1 : 0;
+    const entries = rle(ctsList);
+    ctts = fullBox('ctts', ver, 0, u32s(entries.length), u32s(...entries.flatMap(([n, v]) => [n, v >>> 0])));
+  }
+  let stss = new Uint8Array(0);
+  if (isVideo && syncList.length && syncList.length < sizes.length) {
+    stss = fullBox('stss', 0, 0, u32s(syncList.length), u32s(...syncList));
+  }
+  const stscEntries = [];
+  chunkCounts.forEach((count, i) => {
+    if (!stscEntries.length || stscEntries[stscEntries.length - 1][1] !== count) stscEntries.push([i + 1, count, 1]);
+  });
+  const stsc = fullBox('stsc', 0, 0, u32s(stscEntries.length), u32s(...stscEntries.flat()));
+  const stsz = fullBox('stsz', 0, 0, u32s(0, sizes.length), u32s(...sizes));
+  const use64 = chunkOffsets.some((o) => o > 4294967295);
+  const stco = use64
+    ? fullBox('co64', 0, 0, u32s(chunkOffsets.length), (() => { const b = new Uint8Array(chunkOffsets.length * 8); const dv = new DataView(b.buffer); chunkOffsets.forEach((o, i) => dv.setBigUint64(i * 8, BigInt(o))); return b; })())
+    : fullBox('stco', 0, 0, u32s(chunkOffsets.length), u32s(...chunkOffsets));
+
+  const stbl = box('stbl', stsd, stts, ctts, stss, stsc, stsz, stco);
+  const minf = box('minf', mediaHeader, dinf, stbl);
+  const mdia = box('mdia', mdhd, hdlr, minf);
+  return box('trak', tkhd, edts, mdia);
+}
+
+function buildMoov(video, audio) {
+  const movieTimescale = 1000;
+  const now = Math.floor(Date.now() / 1000) + 2082844800;
+  const dur = (t) => Math.round(t.durations.reduce((a, b) => a + b, 0) * movieTimescale / t.init.timescale);
+  const mvhd = fullBox('mvhd', 0, 0,
+    u32s(now, now, movieTimescale, Math.max(dur(video), dur(audio))),
+    u32s(0x00010000), u16s(0x0100, 0), u32s(0, 0),
+    u32s(0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000),
+    u32s(0, 0, 0, 0, 0, 0), u32s(3));
+  return box('moov', mvhd, buildTrack(video, 1, movieTimescale), buildTrack(audio, 2, movieTimescale));
+}
+
+// writer: { write(Uint8Array):Promise, patchMdatSize(totalMdatSize):Promise }
+async function mergeMp4(videoReader, audioReader, writer, onProgress) {
+  const vStream = new FragmentStream(videoReader);
+  const aStream = new FragmentStream(audioReader);
+  const vInit = await vStream.readInit();
+  const aInit = await aStream.readInit();
+  if (vInit.handler !== 'vide' || aInit.handler !== 'soun') throw new Error('Stream type galat hai');
+
+  const ftyp = box('ftyp', new TextEncoder().encode('isom'), u32s(512), new TextEncoder().encode('isomiso2avc1mp41'));
+  await writer.write(ftyp);
+  const mdatHeader = new Uint8Array(16);
+  const mdv = new DataView(mdatHeader.buffer);
+  mdv.setUint32(0, 1); // largesize
+  mdatHeader.set(new TextEncoder().encode('mdat'), 4);
+  await writer.write(mdatHeader);
+  let offset = ftyp.length + mdatHeader.length;
+  const mdatStart = offset;
+
+  const mkTrack = (init) => ({ init, sizes: [], durations: [], ctsList: [], syncList: [], chunkOffsets: [], chunkCounts: [] });
+  const video = mkTrack(vInit);
+  const audio = mkTrack(aInit);
+
+  let vFrag = await vStream.nextFragment();
+  let aFrag = await aStream.nextFragment();
+  while (vFrag || aFrag) {
+    const vTime = vFrag ? vFrag.decodeTime / vInit.timescale : Infinity;
+    const aTime = aFrag ? aFrag.decodeTime / aInit.timescale : Infinity;
+    const takeVideo = vTime <= aTime;
+    const frag = takeVideo ? vFrag : aFrag;
+    const track = takeVideo ? video : audio;
+    track.chunkOffsets.push(offset);
+    track.chunkCounts.push(frag.samples.length);
+    frag.samples.forEach((s, i) => {
+      track.sizes.push(s.size);
+      track.durations.push(s.duration);
+      track.ctsList.push(s.cts);
+      const nonSync = (s.flags & 0x00010000) !== 0;
+      if (takeVideo && !nonSync) track.syncList.push(track.sizes.length);
+    });
+    await writer.write(frag.data);
+    offset += frag.data.length;
+    if (onProgress) onProgress(vStream.bytesRead + aStream.bytesRead);
+    if (takeVideo) vFrag = await vStream.nextFragment();
+    else aFrag = await aStream.nextFragment();
+  }
+
+  const moov = buildMoov(video, audio);
+  await writer.patchMdatSize((offset - mdatStart) + 16, ftyp.length + 8);
+  await writer.write(moov);
+  return { bytes: offset + moov.length, videoSamples: video.sizes.length, audioSamples: audio.sizes.length };
+}
+
+  const SLICE_BYTES = 128 * 1024 * 1024;
+  class SliceReader {
+    constructor(path, total) { this.path = path; this.total = total || null; this.received = 0; this.reader = null; }
+    async openSlice() {
+      const start = this.received;
+      const end = this.total ? Math.min(this.total, start + SLICE_BYTES) : null;
+      let lastErr = null;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        try {
+          const sep = this.path.includes('?') ? '&' : '?';
+          const res = await fetch(API + this.path + sep + 'start=' + start + (end ? '&end=' + end : ''));
+          if (!res.ok || !res.body) {
+            const j = await res.json().catch(() => ({}));
+            throw new Error(j.error || ('HTTP ' + res.status));
+          }
+          this.reader = res.body.getReader();
+          return;
+        } catch (e) { lastErr = e; await new Promise((r) => setTimeout(r, 1200 * (attempt + 1))); }
+      }
+      throw lastErr || new Error('Stream nahi khula');
+    }
+    async read() {
+      for (;;) {
+        if (!this.reader) {
+          if (this.total && this.received >= this.total) return { done: true };
+          await this.openSlice();
+        }
+        const { done, value } = await this.reader.read();
+        if (done) {
+          this.reader = null;
+          if (this.total && this.received < this.total) continue; // agla slice / resume
+          return { done: true };
+        }
+        this.received += value.length;
+        return { done: false, value };
+      }
+    }
+  }
+
+  async function makeWriter() {
+    try {
+      const root = await navigator.storage.getDirectory();
+      const fh = await root.getFileHandle('vd-merge-' + Date.now() + '.mp4', { create: true });
+      const ws = await fh.createWritable();
+      let pos = 0;
+      return {
+        async write(c) { await ws.write(c); pos += c.length; },
+        async patchMdatSize(total, off) {
+          const b = new Uint8Array(8);
+          new DataView(b.buffer).setBigUint64(0, BigInt(total));
+          await ws.seek(off); await ws.write(b); await ws.seek(pos);
+        },
+        async finish() { await ws.close(); return await fh.getFile(); },
+      };
+    } catch (e) {
+      const parts = [];
+      let pos = 0;
+      return {
+        async write(c) { parts.push({ off: pos, data: c }); pos += c.length; },
+        async patchMdatSize(total, off) {
+          for (const part of parts) {
+            if (off >= part.off && off + 8 <= part.off + part.data.length) {
+              new DataView(part.data.buffer, part.data.byteOffset).setBigUint64(off - part.off, BigInt(total));
+              return;
+            }
+          }
+        },
+        async finish() { return new Blob(parts.map((p) => p.data), { type: 'video/mp4' }); },
+      };
+    }
+  }
+
+  function saveBlob(blob, name) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  }
+
+  async function fetchJsonRetry(url, tries = 4) {
+    let lastErr = null;
+    for (let i = 0; i < tries; i++) {
+      try {
+        const res = await fetch(url);
+        const j = await res.json().catch(() => ({}));
+        if (res.ok) return j;
+        lastErr = new Error(j.error || 'Server error');
+      } catch (e) { lastErr = e; }
+      if (i < tries - 1) await new Promise((r) => setTimeout(r, 1200 * (i + 1)));
+    }
+    throw lastErr;
+  }
+
+  async function doMerge(plan) {
+    const total = (plan.videoBytes || 0) + (plan.audioBytes || 0);
+    const note = plan.steppedDown
+      ? ` Ye video bohat lambi/bari hai, is liye ${plan.requestedHeight}p ki jagah ${plan.height}p mein merge ho raha hai taake download fail na ho.`
+      : '';
+    setStatus(`🎬 ${plan.height}p video + audio download aur merge ho raha hai…${note}`, '', true);
+    const writer = await makeWriter();
+    let lastShown = 0;
+    const result = await mergeMp4(
+      new SliceReader(plan.videoPath, plan.videoBytes),
+      new SliceReader(plan.audioPath, plan.audioBytes),
+      writer,
+      (got) => {
+        const now = Date.now();
+        if (now - lastShown < 500) return;
+        lastShown = now;
+        const pct = total ? Math.min(99, Math.floor(got * 100 / total)) : 0;
+        setStatus(`🎬 ${plan.height}p merge ho raha hai… ${(got / 1048576).toFixed(0)} / ${(total / 1048576).toFixed(0)} MB (${pct}%)${note}`, '', true);
+      });
+    const blob = await writer.finish();
+    saveBlob(blob, plan.filename);
+    setStatus('✅ Download ho gaya: ' + plan.filename + ' (' + (blob.size / 1048576).toFixed(1) + ' MB)', 'ok');
+    return result;
+  }
+
   async function download() {
     const url = linkEl.value.trim();
     if (!/^https?:\/\//i.test(url)) { setStatus('Pehle sahi video link paste karein.', 'err'); return; }
@@ -136,9 +608,7 @@
     document.getElementById('preview').style.display = 'none';
     try {
       setStatus('Video ki maloomat li ja rahi hain…', '', true);
-      const infoRes = await fetch(API + '/api/info?url=' + encodeURIComponent(url));
-      const info = await infoRes.json().catch(() => ({}));
-      if (!infoRes.ok) throw new Error(info.error || 'Video load nahi hui.');
+      const info = await fetchJsonRetry(API + '/api/info?url=' + encodeURIComponent(url));
       if (info.thumbnail) {
         document.getElementById('thumb').src = info.thumbnail;
         document.getElementById('ptitle').textContent = info.title || '';
@@ -147,27 +617,34 @@
           (info.heights && info.heights.length ? ' • ' + info.heights[0] + 'p tak available' : '');
         document.getElementById('preview').style.display = 'flex';
       }
-      setStatus((mode === 'mp3' ? 'MP3 ban raha hai' : 'Video download + audio merge ho raha hai') + '… bari file mein 1 minute tak lag sakta hai.', '', true);
+      setStatus((mode === 'mp3' ? 'MP3 ban raha hai' : 'Video download + audio merge ho raha hai') + '… bari file mein time lag sakta hai.', '', true);
       const dl = API + '/api/download?url=' + encodeURIComponent(url) +
                  '&mode=' + mode + '&quality=' + encodeURIComponent(qualityEl.value);
-      const res = await fetch(dl);
-      if (!res.ok) {
-        const j = await res.json().catch(() => ({}));
-        throw new Error(j.error || 'Download fail ho gaya, dobara try karein.');
+      let res = null;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        res = await fetch(dl);
+        if (res.ok) break;
+        if (attempt === 3) {
+          const j = await res.json().catch(() => ({}));
+          throw new Error(j.error || 'Download fail ho gaya, dobara try karein.');
+        }
+        await res.body?.cancel().catch(() => {});
+        await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+      }
+      if ((res.headers.get('Content-Type') || '').includes('application/json')) {
+        const plan = await res.json();
+        if (plan.merge) { await doMerge(plan); return; }
+        throw new Error(plan.error || 'Download fail ho gaya.');
       }
       const blob = await res.blob();
       let name = mode === 'mp3' ? 'audio.mp3' : 'video.mp4';
       const cd = res.headers.get('Content-Disposition') || '';
       const m = cd.match(/filename\*=UTF-8''([^;]+)/);
       if (m) name = decodeURIComponent(m[1]);
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = name;
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      saveBlob(blob, name);
       setStatus('✅ Download ho gaya: ' + name + ' (' + (blob.size / 1048576).toFixed(1) + ' MB)', 'ok');
     } catch (e) {
-      setStatus('❌ ' + (e.message || e), 'err');
+      setStatus('❌ ' + (/failed to fetch/i.test(e.message||'') ? 'Server se rabta nahi hua. Internet check karke dobara try karein.' : (e.message || e)), 'err');
     } finally {
       goBtn.disabled = false;
     }
