@@ -1,0 +1,1 @@
+{"$schema":"https://openapi.vercel.sh/vercel.json","functions":{"api/download.js":{"includeFiles":"node_modules/ffmpeg-static/**","maxDuration":60},"api/info.js":{"maxDuration":30}},"headers":[{"headers":[{"key":"Access-Control-Allow-Origin","value":"*"}],"source":"/api/(.*)"}]}

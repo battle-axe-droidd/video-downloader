@@ -1,0 +1,1 @@
+{"author":"Mr. Abdul Rahman Dogar","dependencies":{"ffmpeg-static":"^5.2.0","youtubei.js":"^18.3.0"},"description":"YouTube, TikTok and Instagram video downloader — single-file frontend on GitHub Pages, own backend API on Vercel.","engines":{"node":">=20"},"name":"video-downloader","private":true,"type":"module","version":"1.0.0"}

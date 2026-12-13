@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Video Downloader — YouTube, TikTok, Instagram MP4 / MP3</title>
+<meta name="description" content="Paste a YouTube, TikTok or Instagram link and download the video in highest quality MP4, or convert it to MP3. Free, no sign-up.">
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; font-family:'Segoe UI',system-ui,-apple-system,Roboto,Arial,sans-serif; }
+  body { min-height:100vh; background:linear-gradient(135deg,#0f0c29,#302b63 55%,#24243e); color:#fff; display:flex; flex-direction:column; align-items:center; padding:32px 16px 48px; }
+  .logo { font-size:44px; margin-bottom:6px; }
+  h1 { font-size:clamp(28px,6vw,44px); font-weight:800; text-align:center; background:linear-gradient(90deg,#ff512f,#dd2476,#8e2de2); -webkit-background-clip:text; background-clip:text; color:transparent; }
+  .sub { color:#cfd2ff; margin:10px 0 28px; text-align:center; font-size:15px; }
+  .badges { display:flex; gap:8px; flex-wrap:wrap; justify-content:center; margin-bottom:26px; }
+  .badge { background:rgba(255,255,255,.1); border:1px solid rgba(255,255,255,.18); padding:6px 14px; border-radius:999px; font-size:13px; }
+  .card { width:100%; max-width:680px; background:rgba(255,255,255,.07); border:1px solid rgba(255,255,255,.14); border-radius:20px; padding:26px; backdrop-filter:blur(10px); box-shadow:0 20px 50px rgba(0,0,0,.35); }
+  .row { display:flex; gap:10px; }
+  input[type=url] { flex:1; min-width:0; padding:15px 16px; border-radius:12px; border:2px solid rgba(255,255,255,.2); background:rgba(0,0,0,.35); color:#fff; font-size:15px; outline:none; }
+  input[type=url]:focus { border-color:#dd2476; }
+  input::placeholder { color:#9aa0c7; }
+  button { cursor:pointer; border:none; border-radius:12px; font-weight:700; transition:transform .12s,opacity .12s; }
+  button:active { transform:scale(.97); }
+  button:disabled { opacity:.55; cursor:wait; }
+  .paste { padding:0 16px; background:rgba(255,255,255,.14); color:#fff; font-size:14px; }
+  .opts { display:flex; gap:10px; margin-top:16px; flex-wrap:wrap; }
+  .seg { display:flex; background:rgba(0,0,0,.35); border-radius:12px; padding:4px; }
+  .seg button { padding:10px 20px; background:transparent; color:#cfd2ff; font-size:15px; border-radius:9px; }
+  .seg button.active { background:linear-gradient(90deg,#ff512f,#dd2476); color:#fff; }
+  select { padding:10px 12px; border-radius:12px; border:2px solid rgba(255,255,255,.2); background:rgba(0,0,0,.35); color:#fff; font-size:15px; outline:none; }
+  select option { color:#111; }
+  .go { width:100%; margin-top:18px; padding:16px; font-size:18px; color:#fff; background:linear-gradient(90deg,#ff512f,#dd2476,#8e2de2); box-shadow:0 10px 26px rgba(221,36,118,.4); }
+  .status { margin-top:16px; font-size:14px; color:#cfd2ff; min-height:20px; text-align:center; word-break:break-word; }
+  .status.err { color:#ff8fa3; }
+  .status.ok { color:#7bf1a8; }
+  .preview { display:none; margin-top:20px; gap:16px; align-items:center; background:rgba(0,0,0,.3); border-radius:14px; padding:14px; }
+  .preview img { width:150px; max-width:40%; aspect-ratio:16/9; object-fit:cover; border-radius:10px; background:#222; }
+  .preview .t { font-weight:700; font-size:15px; line-height:1.35; }
+  .preview .a { color:#9aa0c7; font-size:13px; margin-top:5px; }
+  .spin { display:inline-block; width:15px; height:15px; border:2px solid rgba(255,255,255,.35); border-top-color:#fff; border-radius:50%; animation:s 0.8s linear infinite; vertical-align:-3px; margin-right:7px; }
+  @keyframes s { to { transform:rotate(360deg); } }
+  .how { max-width:680px; width:100%; margin-top:28px; display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; }
+  .step { background:rgba(255,255,255,.06); border:1px solid rgba(255,255,255,.12); border-radius:14px; padding:16px; font-size:14px; color:#cfd2ff; }
+  .step b { color:#fff; display:block; margin-bottom:5px; }
+  footer { margin-top:34px; color:#8b90b8; font-size:12.5px; text-align:center; max-width:640px; line-height:1.6; }
+</style>
+</head>
+<body>
+  <div class="logo">⬇️🎬</div>
+  <h1>Video Downloader</h1>
+  <p class="sub">YouTube, TikTok aur Instagram video highest quality mein download karein — MP4 ya MP3</p>
+  <div class="badges">
+    <span class="badge">▶️ YouTube + Shorts</span>
+    <span class="badge">🎵 TikTok (no watermark)</span>
+    <span class="badge">📸 Instagram Reels</span>
+    <span class="badge">🎧 MP3 320kbps</span>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <input type="url" id="link" placeholder="Video ka link yahan paste karein…" autocomplete="off" spellcheck="false">
+      <button class="paste" id="pasteBtn" type="button">Paste</button>
+    </div>
+    <div class="opts">
+      <div class="seg" id="modeSeg">
+        <button type="button" data-mode="mp4" class="active">🎬 MP4 Video</button>
+        <button type="button" data-mode="mp3">🎧 MP3 Audio</button>
+      </div>
+      <select id="quality" title="Quality">
+        <option value="max" selected>Highest Quality</option>
+        <option value="2160">2160p (4K)</option>
+        <option value="1440">1440p (2K)</option>
+        <option value="1080">1080p Full HD</option>
+        <option value="720">720p HD</option>
+        <option value="480">480p</option>
+        <option value="360">360p</option>
+      </select>
+    </div>
+    <button class="go" id="goBtn" type="button">⬇️ Download</button>
+    <div class="status" id="status"></div>
+    <div class="preview" id="preview">
+      <img id="thumb" alt="">
+      <div><div class="t" id="ptitle"></div><div class="a" id="pauthor"></div></div>
+    </div>
+  </div>
+
+  <div class="how">
+    <div class="step"><b>1. Link copy karein</b>YouTube, TikTok ya Instagram app se video ka link copy karein.</div>
+    <div class="step"><b>2. Paste karein</b>Upar wale box mein link paste karke MP4 ya MP3 select karein.</div>
+    <div class="step"><b>3. Download</b>Download dabayein, file seedha aapke phone/PC mein save ho jayegi.</div>
+  </div>
+
+  <footer>
+    Sirf wohi content download karein jis ke rights aap ke paas hon ya jo public/Creative Commons ho.
+    Bari files (lambi video, 4K) mein time zyada lag sakta hai — agar fail ho to 1080p ya 720p try karein.<br>
+    Made by Mr. Abdul Rahman Dogar
+  </footer>
+
+<script>
+  // Apna backend (Vercel) — frontend GitHub Pages par hai, processing yahan hoti hai.
+  const API = location.hostname.endsWith('.vercel.app')
+    ? '' // backend isi deployment mein hai
+    : 'https://video-downloader-api-abdulrahman-dogar-web.vercel.app';
+  const linkEl = document.getElementById('link');
+  const statusEl = document.getElementById('status');
+  const goBtn = document.getElementById('goBtn');
+  const qualityEl = document.getElementById('quality');
+  let mode = 'mp4';
+
+  document.getElementById('modeSeg').addEventListener('click', (e) => {
+    const b = e.target.closest('button'); if (!b) return;
+    mode = b.dataset.mode;
+    document.querySelectorAll('#modeSeg button').forEach(x => x.classList.toggle('active', x === b));
+    qualityEl.style.display = mode === 'mp3' ? 'none' : '';
+  });
+
+  document.getElementById('pasteBtn').addEventListener('click', async () => {
+    try { linkEl.value = await navigator.clipboard.readText(); linkEl.focus(); }
+    catch { linkEl.focus(); setStatus('Clipboard access nahi mila, link khud paste kar dein (long-press → Paste).', 'err'); }
+  });
+
+  function setStatus(msg, cls = '', spin = false) {
+    statusEl.className = 'status ' + cls;
+    statusEl.innerHTML = (spin ? '<span class="spin"></span>' : '') + msg;
+  }
+
+  function fmtDur(s) {
+    if (!s) return '';
+    const m = Math.floor(s / 60), sec = Math.round(s % 60);
+    return ' • ' + m + ':' + String(sec).padStart(2, '0');
+  }
+
+  async function download() {
+    const url = linkEl.value.trim();
+    if (!/^https?:\/\//i.test(url)) { setStatus('Pehle sahi video link paste karein.', 'err'); return; }
+    goBtn.disabled = true;
+    document.getElementById('preview').style.display = 'none';
+    try {
+      setStatus('Video ki maloomat li ja rahi hain…', '', true);
+      const infoRes = await fetch(API + '/api/info?url=' + encodeURIComponent(url));
+      const info = await infoRes.json().catch(() => ({}));
+      if (!infoRes.ok) throw new Error(info.error || 'Video load nahi hui.');
+      if (info.thumbnail) {
+        document.getElementById('thumb').src = info.thumbnail;
+        document.getElementById('ptitle').textContent = info.title || '';
+        document.getElementById('pauthor').textContent =
+          (info.author || '') + fmtDur(info.duration) +
+          (info.heights && info.heights.length ? ' • ' + info.heights[0] + 'p tak available' : '');
+        document.getElementById('preview').style.display = 'flex';
+      }
+      setStatus((mode === 'mp3' ? 'MP3 ban raha hai' : 'Video download + audio merge ho raha hai') + '… bari file mein 1 minute tak lag sakta hai.', '', true);
+      const dl = API + '/api/download?url=' + encodeURIComponent(url) +
+                 '&mode=' + mode + '&quality=' + encodeURIComponent(qualityEl.value);
+      const res = await fetch(dl);
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error(j.error || 'Download fail ho gaya, dobara try karein.');
+      }
+      const blob = await res.blob();
+      let name = mode === 'mp3' ? 'audio.mp3' : 'video.mp4';
+      const cd = res.headers.get('Content-Disposition') || '';
+      const m = cd.match(/filename\*=UTF-8''([^;]+)/);
+      if (m) name = decodeURIComponent(m[1]);
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = name;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      setStatus('✅ Download ho gaya: ' + name + ' (' + (blob.size / 1048576).toFixed(1) + ' MB)', 'ok');
+    } catch (e) {
+      setStatus('❌ ' + (e.message || e), 'err');
+    } finally {
+      goBtn.disabled = false;
+    }
+  }
+
+  goBtn.addEventListener('click', download);
+  linkEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') download(); });
+</script>
+</body>
+</html>
